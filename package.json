@@ -1,0 +1,10 @@
+{
+  "name": "aigc-tool-factory",
+  "version": "1.0.0",
+  "description": "AIGC Tool Factory - 标准化底座生产个性化工具",
+  "private": true,
+  "scripts": {
+    "dev": "python3 server.py",
+    "start": "python3 server.py"
+  }
+}
