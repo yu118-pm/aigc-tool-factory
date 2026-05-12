@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 import base64
-import importlib.util
 import json
 import mimetypes
+import os
 import re
 import shutil
-import sys
 import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -13,14 +12,18 @@ from urllib.parse import unquote, urlparse
 
 import requests
 
-
-ROOT = Path(__file__).resolve().parents[1]
+# ── Paths ────────────────────────────────────────────────────────────────────
 DEMO_DIR = Path(__file__).resolve().parent
 GENERATED_DIR = DEMO_DIR / "generated"
 TMP_DIR = DEMO_DIR / ".tmp"
+PROMPTS_EFFECTS = DEMO_DIR / "prompts" / "effects"
+PROMPTS_DETAIL = DEMO_DIR / "prompts" / "detail"
 
-A_PLUS_SCRIPT = ROOT / "传盛A+&效果图" / "generate_aplus.py"
-A_PLUS_DETAIL_PROMPTS = ROOT / "A+详情" / "提示词版本方案" / "新版prompt设计方案" / "prompts"
+# ── Environment Variables ─────────────────────────────────────────────────────
+GENERATE_API_KEY = os.environ.get("GENERATE_API_KEY", "sk-876fee84b62547f7acd2b4656f568db2")
+DIFY_BASE_URL = os.environ.get("DIFY_BASE_URL", "")
+DIFY_API_KEY = os.environ.get("DIFY_API_KEY", "")
+DASHSCOPE_API_KEY = os.environ.get("DASHSCOPE_API_KEY", "")
 
 SUBMIT_URL = "https://grsai.dakka.com.cn/v1/draw/nano-banana"
 RESULT_URL = "https://grsai.dakka.com.cn/v1/draw/result"
@@ -28,19 +31,74 @@ MODEL = "nano-banana-pro"
 ASPECT = "16:9"
 IMAGE_SIZE = "1K"
 MAX_IMAGES = 8
-VIDEO_APP_URL = "http://127.0.0.1:3002"
-COLOR_APP_URL = "http://127.0.0.1:3003"
+
+# ── Prompt Templates (from generate_aplus.py) ────────────────────────────────
+MODEL_DESC = {
+    "female": "Caucasian female, wheat / light-tan skin tone, natural makeup, relaxed confident pose, age 22-32, hair styled naturally",
+    "male": "Caucasian male, athletic build, wheat / light-tan skin tone, natural grooming, relaxed confident pose, age 25-35",
+}
+
+_GLOBAL_STYLE_TPL = (
+    "You are generating an Amazon US A+ module banner for a fashion product.\n\n"
+    "[GLOBAL STYLE LOCK]\n"
+    "- Platform: Amazon.com (US marketplace) A+ Content banner.\n"
+    "- Aesthetic: clean, bright, premium e-commerce lookbook; soft natural lighting;\n"
+    "  editorial magazine feel; generous negative space; muted neutral palette\n"
+    "  (off-white, cream, beige, soft grey) unless the product color dictates otherwise.\n"
+    "- Model: {model_desc}. EACH SINGLE SHOT MUST CONTAIN EXACTLY ONE MODEL.\n"
+    "- Product fidelity (CRITICAL): Preserve exact garment silhouette, cut, neckline,\n"
+    "  sleeve length, hem, fabric texture, weave, print pattern, exact color of each SKU.\n"
+    "- Typography: modern serif display mixed with clean sans-serif; English copy only.\n"
+    "- Output: photo-realistic, 8k, sharp focus on garment, no watermark.\n\n"
+    "[COPYWRITING RULES]\n"
+    "- product_name = \"{product_name}\"\n"
+    "- Target Audience = \"{target_audience}\"\n"
+    "- brand_name = \"{brand_name}\""
+)
+
+ARCHETYPES = {
+    "HERO_SINGLE": "COMPOSITION ARCHETYPE: HERO SINGLE.\n- A single main model occupies 50%-75% of the frame.\n- Full body or 3/4 length; large clean negative space for typography.\n- The banner contains exactly ONE model.",
+    "HERO_ACCENT": "COMPOSITION ARCHETYPE: HERO + ACCENT.\n- 1 large hero at 60%-80% + 1-2 clearly smaller supporting shots.\n- Hero and supports MUST differ clearly in crop, action, or framing.",
+    "MODULAR_COLLAGE": "COMPOSITION ARCHETYPE: MODULAR COLLAGE.\n- 2-4 image modules arranged scattered, overlapping, aligned, or staggered.\n- One module MUST be the visual anchor via size or position.",
+    "MAGAZINE_SPREAD": "COMPOSITION ARCHETYPE: MAGAZINE SPREAD.\n- One large hero visual at 60%-80% + one single auxiliary panel.\n- Deliberately asymmetric proportions; strong editorial energy.",
+    "TRIPTYCH": "COMPOSITION ARCHETYPE: TRIPTYCH.\n- Three panels: front / back / detail, OR full-body / half-body / atmosphere.",
+}
+ARCHETYPE_ROTATION = ["HERO_SINGLE", "HERO_ACCENT", "MODULAR_COLLAGE", "MAGAZINE_SPREAD", "TRIPTYCH"]
+
+SCENE_LAYOUTS = {
+    "POLAROID": "LAYOUT: Polaroid collage: 4 photo frames with thin white borders, slightly tilted and overlapping.",
+    "FILMSTRIP": "LAYOUT: Film-strip grid: 4 equal-width vertical panels side by side; text overlay at top or bottom.",
+    "ASYMMETRIC": "LAYOUT: Asymmetric editorial: 1 large dominant scene + 3 smaller accent scenes arranged around it.",
+}
+SCENE_LAYOUT_ROTATION = ["POLAROID", "FILMSTRIP", "ASYMMETRIC"]
 
 
-def load_aplus_module():
-    spec = importlib.util.spec_from_file_location("generate_aplus_runtime", A_PLUS_SCRIPT)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["generate_aplus_runtime"] = module
-    spec.loader.exec_module(module)
-    return module
+def pick_archetype(case_index, override=None):
+    if override and override in ARCHETYPES:
+        name = override
+    else:
+        name = ARCHETYPE_ROTATION[case_index % len(ARCHETYPE_ROTATION)]
+    return name, ARCHETYPES[name]
 
 
-APLUS = load_aplus_module()
+def pick_scene_layout(case_index, override=None):
+    if override and override in SCENE_LAYOUTS:
+        name = override
+    else:
+        name = SCENE_LAYOUT_ROTATION[case_index % len(SCENE_LAYOUT_ROTATION)]
+    return name, SCENE_LAYOUTS[name]
+
+
+def load_effects_prompt(task):
+    """Load prompt template from prompts/effects/ directory."""
+    mapping = {"主图": "1-主图.md", "细节图": "2-细节图.md", "尺寸图": "3-尺寸图.md", "多场景图": "4-多场景展示图.md", "颜色展示图": "5-颜色展示图.md"}
+    filename = mapping.get(task)
+    if not filename:
+        return None
+    path = PROMPTS_EFFECTS / filename
+    if path.exists():
+        return path.read_text(encoding="utf-8")
+    return None
 
 
 def json_response(handler, status, payload):
@@ -131,7 +189,7 @@ def submit_job(prompt, images):
     }
     response = requests.post(
         SUBMIT_URL,
-        headers={"Authorization": f"Bearer {APLUS.API_KEY}", "Content-Type": "application/json"},
+        headers={"Authorization": f"Bearer {GENERATE_API_KEY}", "Content-Type": "application/json"},
         json=payload,
         timeout=60,
     )
@@ -147,7 +205,7 @@ def poll_result(job_id, poll_interval=5, max_wait=600):
     while time.time() < deadline:
         response = requests.post(
             RESULT_URL,
-            headers={"Authorization": f"Bearer {APLUS.API_KEY}", "Content-Type": "application/json"},
+            headers={"Authorization": f"Bearer {GENERATE_API_KEY}", "Content-Type": "application/json"},
             json={"id": job_id},
             timeout=30,
         )
@@ -194,40 +252,47 @@ def effect_prompt(task, payload, slots):
     target = payload.get("targetAudience") or "women, daily commute and vacation"
     brand = payload.get("brandName") or ""
     gender = payload.get("gender") or "female"
-    global_style = APLUS._GLOBAL_STYLE_TPL.format(
-        model_desc=APLUS.MODEL_DESC.get(gender, APLUS.MODEL_DESC["female"]),
+    global_style = _GLOBAL_STYLE_TPL.format(
+        model_desc=MODEL_DESC.get(gender, MODEL_DESC["female"]),
         product_name=product_name,
         target_audience=target,
         brand_name=brand,
     )
+    prompt_md = load_effects_prompt(task)
     if task == "主图":
-        _, block = APLUS.pick_archetype(0, payload.get("layout"))
+        _, block = pick_archetype(0, payload.get("layout"))
         selected = slot_list(slots, "skuFront")
         if not selected:
             raise ValueError("主图需要上传正面 SKU 图")
         back = slot_list(slots, "skuBack")
-        return APLUS._PROMPT_MAIN.format(global_style=global_style, archetype_block=block), (selected[:1] + back[:1]) if back else selected[:1]
+        prompt = f"{global_style}\n\n[TASK] Compose an A+ MAIN HERO banner.\n\n{block}"
+        return prompt, (selected[:1] + back[:1]) if back else selected[:1]
     if task == "细节图":
         selected = slot_list(slots, "skuFront")
         if not selected:
             raise ValueError("细节图需要上传正面 SKU 图")
-        return APLUS._PROMPT_DETAIL.format(global_style=global_style), selected[:1]
+        prompt = f"{global_style}\n\n[TASK] Compose an A+ DETAIL / FEATURES banner highlighting craftsmanship and key selling points."
+        return prompt, selected[:1]
     if task == "尺寸图":
         selected = slot_list(slots, "skuFront", "sizeChart")
         if len(selected) < 2:
             raise ValueError("尺寸图需要上传正面 SKU 图和尺码表图")
-        return APLUS._PROMPT_SIZE.format(global_style=global_style), selected[:2]
+        prompt = f"{global_style}\n\n[TASK] Compose an A+ SIZE & FIT banner. Image 2 = size chart, reproduce values 100% verbatim."
+        return prompt, selected[:2]
     if task == "多场景图":
-        _, block = APLUS.pick_scene_layout(0, payload.get("layout"))
+        _, block = pick_scene_layout(0, payload.get("layout"))
         selected = slot_list(slots, "skuFront", "skuBack")
         if not selected:
             raise ValueError("多场景图需要至少上传正面 SKU 图")
-        return APLUS._PROMPT_SCENE.format(global_style=global_style, layout_block=block), selected[:2]
+        prompt = f"{global_style}\n\n[TASK] Compose an A+ MULTI-SCENE lifestyle banner.\n\n{block}"
+        return prompt, selected[:2]
     if task == "颜色展示图":
         selected = slot_list(slots, "skuFront")
         if not selected:
             raise ValueError("颜色展示图需要上传正面 SKU 图")
-        return APLUS._PROMPT_COLOR.format(global_style=global_style, num_colors=min(len(selected), MAX_IMAGES)), selected[:MAX_IMAGES]
+        num_colors = min(len(selected), MAX_IMAGES)
+        prompt = f"{global_style}\n\n[TASK] Compose an A+ COLOR SHOWCASE banner. N={num_colors} color variants. ALL must appear."
+        return prompt, selected[:MAX_IMAGES]
     raise ValueError(f"未知图型：{task}")
 
 
@@ -269,7 +334,7 @@ def detail_prompt(task, payload, slots):
     if task not in files:
         raise ValueError(f"未知图型：{task}")
     filename, layout_key = files[task]
-    markdown = (A_PLUS_DETAIL_PROMPTS / filename).read_text(encoding="utf-8")
+    markdown = (PROMPTS_DETAIL / filename).read_text(encoding="utf-8")
     prompt = first_text_fence(markdown)
     if mode == "dual_front":
         input_spec = (
@@ -354,7 +419,10 @@ def validate_batch_slots(kind, slots):
 
 
 def post_json(url, payload, timeout=180):
-    response = requests.post(url, json=payload, timeout=timeout)
+    headers = {"Content-Type": "application/json"}
+    if "dify" in url.lower() or DIFY_BASE_URL in url:
+        headers["Authorization"] = f"Bearer {DIFY_API_KEY}"
+    response = requests.post(url, json=payload, headers=headers, timeout=timeout)
     text = response.text
     try:
         body = response.json()
@@ -366,6 +434,8 @@ def post_json(url, payload, timeout=180):
 
 
 def call_video_tool(payload, folder):
+    if not DIFY_BASE_URL or not DIFY_API_KEY:
+        raise ValueError("未配置 DIFY_BASE_URL 或 DIFY_API_KEY 环境变量")
     images = [save_data_url(value, folder, index) for index, value in enumerate(payload.get("images") or [], 1)]
     if not images:
         raise ValueError("请上传商品图片")
@@ -373,7 +443,8 @@ def call_video_tool(payload, folder):
     for image in images:
         with image.open("rb") as handle:
             response = requests.post(
-                f"{VIDEO_APP_URL}/api/dify/files/upload",
+                f"{DIFY_BASE_URL}/files/upload",
+                headers={"Authorization": f"Bearer {DIFY_API_KEY}"},
                 files={"file": (image.name, handle, mimetypes.guess_type(str(image))[0] or "image/jpeg")},
                 data={"user": "tool-factory"},
                 timeout=120,
@@ -413,11 +484,13 @@ def call_video_tool(payload, folder):
         "response_mode": "blocking",
         "user": "tool-factory",
     }
-    result = post_json(f"{VIDEO_APP_URL}/api/dify/chat", chat_payload, timeout=300)
+    result = post_json(f"{DIFY_BASE_URL}/chat-messages", chat_payload, timeout=300)
     return {"uploadedFiles": uploaded, "answer": result.get("answer") or json.dumps(result, ensure_ascii=False)}
 
 
 def call_color_tool(payload):
+    if not DASHSCOPE_API_KEY:
+        raise ValueError("未配置 DASHSCOPE_API_KEY 环境变量")
     product_image = payload.get("productImage")
     color_image = payload.get("colorImage")
     color_hex = payload.get("colorHex") or "#"
@@ -428,53 +501,94 @@ def call_color_tool(payload):
 
     analysis = None
     prompt = payload.get("prompt") or ""
+
+    # Step 1: Analyze reference color image via Qwen VL
     if color_image:
-        analysis_body = post_json(
-            f"{COLOR_APP_URL}/api/analyze-color",
-            {"imageBase64": color_image, "algorithmColors": payload.get("algorithmColors")},
+        vl_messages = [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": color_image}},
+            {"type": "text", "text": "分析这张图片中最主要的颜色。返回JSON格式：{\"mainColor\":\"#hex\",\"highlightColor\":\"#hex\",\"shadowColor\":\"#hex\"}"}
+        ]}]
+        vl_resp = requests.post(
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions",
+            headers={"Authorization": f"Bearer {DASHSCOPE_API_KEY}", "Content-Type": "application/json"},
+            json={"model": "qwen-vl-max", "messages": vl_messages},
             timeout=90,
         )
-        analysis = analysis_body.get("analysis")
-        if analysis:
-            color_hex = analysis.get("mainColor") or color_hex
-            prompt = "\n".join([
-                "将图中服装的颜色修改为以下目标颜色：",
-                f"面料本色的整体主色色号 {analysis.get('mainColor')}。",
-                f"亮部和受光区域使用色号 {analysis.get('highlightColor')}。",
-                f"阴影和褶皱区域使用色号 {analysis.get('shadowColor')}。",
-                "保留原图的服装版型、褶皱结构、面料质感和光影层次关系，只改变颜色，其他部分保持不变。",
-            ])
+        if vl_resp.ok:
+            vl_body = vl_resp.json()
+            content = vl_body.get("choices", [{}])[0].get("message", {}).get("content", "")
+            color_match = re.search(r'\{[^}]*"mainColor"[^}]*\}', content)
+            if color_match:
+                try:
+                    analysis = json.loads(color_match.group(0))
+                    color_hex = analysis.get("mainColor") or color_hex
+                    prompt = "\n".join([
+                        "将图中服装的颜色修改为以下目标颜色：",
+                        f"面料本色的整体主色色号 {analysis.get('mainColor')}。",
+                        f"亮部和受光区域使用色号 {analysis.get('highlightColor')}。",
+                        f"阴影和褶皱区域使用色号 {analysis.get('shadowColor')}。",
+                        "保留原图的服装版型、褶皱结构、面料质感和光影层次关系，只改变颜色，其他部分保持不变。",
+                    ])
+                except json.JSONDecodeError:
+                    pass
 
-    generate_payload = {
-        "imageBase64": product_image,
-        "colorHex": color_hex,
+    # Step 2: Generate recolored image via DashScope
+    gen_prompt = prompt or f"将图中服装颜色修改为 {color_hex}，保留原图版型和质感。"
+    gen_payload = {
         "model": payload.get("model") or "wan2.7-image",
-        "prompt": prompt or None,
+        "input": {"prompt": gen_prompt, "ref_img": product_image},
+        "parameters": {"size": "1024*1024", "n": 1},
     }
-    try:
-        generated = post_json(f"{COLOR_APP_URL}/api/generate", generate_payload, timeout=130)
-        return {"analysis": analysis, "prompt": prompt, **generated}
-    except Exception:
-        async_body = post_json(f"{COLOR_APP_URL}/api/generate-async", generate_payload, timeout=90)
-        task_id = async_body.get("taskId")
-        if task_id:
-            for _ in range(60):
-                time.sleep(3)
-                task = requests.get(f"{COLOR_APP_URL}/api/task/{task_id}", timeout=30).json()
-                if task.get("status") == "SUCCEEDED" and task.get("images"):
-                    return {"analysis": analysis, "prompt": prompt, "success": True, "imageUrl": task["images"][0], "taskId": task_id}
-                if task.get("status") == "FAILED":
-                    raise RuntimeError(task.get("error") or "调色任务失败")
-        return {"analysis": analysis, "prompt": prompt, **async_body}
+    gen_resp = requests.post(
+        "https://dashscope.aliyuncs.com/api/v1/services/aigc/image2image/image-synthesis",
+        headers={"Authorization": f"Bearer {DASHSCOPE_API_KEY}", "Content-Type": "application/json", "X-DashScope-Async": "enable"},
+        json=gen_payload,
+        timeout=90,
+    )
+    if not gen_resp.ok:
+        raise RuntimeError(gen_resp.text or "DashScope 调色提交失败")
+    gen_body = gen_resp.json()
+    task_id = gen_body.get("output", {}).get("task_id")
+    if not task_id:
+        raise RuntimeError("未获取到 DashScope task_id")
+
+    # Step 3: Poll for result
+    for _ in range(60):
+        time.sleep(3)
+        poll_resp = requests.get(
+            f"https://dashscope.aliyuncs.com/api/v1/tasks/{task_id}",
+            headers={"Authorization": f"Bearer {DASHSCOPE_API_KEY}"},
+            timeout=30,
+        )
+        if not poll_resp.ok:
+            continue
+        task_data = poll_resp.json().get("output", {})
+        if task_data.get("task_status") == "SUCCEEDED":
+            results = task_data.get("results", [])
+            image_url = results[0].get("url") if results else ""
+            return {"analysis": analysis, "prompt": gen_prompt, "success": True, "imageUrl": image_url, "taskId": task_id}
+        if task_data.get("task_status") == "FAILED":
+            raise RuntimeError(task_data.get("message") or "调色任务失败")
+    raise TimeoutError("调色任务超时")
 
 
 class Handler(SimpleHTTPRequestHandler):
+    def end_headers(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        super().end_headers()
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.end_headers()
+
     def translate_path(self, path):
         path = unquote(urlparse(path).path)
         if path.startswith("/tool-factory-demo/"):
             relative = path[len("/tool-factory-demo/"):]
             return str(DEMO_DIR / relative)
-        return str(ROOT / path.lstrip("/"))
+        return str(DEMO_DIR / path.lstrip("/"))
 
     def do_POST(self):
         parsed = urlparse(self.path)
@@ -556,8 +670,10 @@ class Handler(SimpleHTTPRequestHandler):
 def main():
     GENERATED_DIR.mkdir(parents=True, exist_ok=True)
     TMP_DIR.mkdir(parents=True, exist_ok=True)
-    server = ThreadingHTTPServer(("127.0.0.1", 8011), Handler)
-    print("Tool Factory server: http://127.0.0.1:8011/tool-factory-demo/")
+    port = int(os.environ.get("PORT", 8011))
+    host = "0.0.0.0" if os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RENDER") else "127.0.0.1"
+    server = ThreadingHTTPServer((host, port), Handler)
+    print(f"Tool Factory server: http://{host}:{port}/")
     server.serve_forever()
 
 
